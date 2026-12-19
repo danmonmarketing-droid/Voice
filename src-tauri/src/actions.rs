@@ -460,13 +460,55 @@ pub(crate) async fn process_transcription_output(
     transcription: &str,
     post_process: bool,
 ) -> ProcessedTranscription {
+    process_transcription_output_with_mode(app, transcription, post_process, None).await
+}
+
+/// Like `process_transcription_output`, but voice commands ("Modo …",
+/// "Activa traducción"), when given, replace the global post-processing: the
+/// text without the commands goes to Ollama, and on any failure that text is
+/// pasted as is.
+pub(crate) async fn process_transcription_output_with_mode(
+    app: &AppHandle,
+    transcription: &str,
+    post_process: bool,
+    dictation: Option<&crate::modes::Dictation>,
+) -> ProcessedTranscription {
     let settings = get_settings(app);
     let mut final_text = transcription.to_string();
     let mut post_processed_text: Option<String> = None;
     let mut post_process_prompt: Option<String> = None;
     let mut post_process_failed = false;
 
-    if post_process {
+    if let Some(dictation) = dictation {
+        // Never paste the spoken commands, even if Ollama fails.
+        final_text = dictation.text.clone();
+        if !is_blank_transcription(&dictation.text) {
+            let started = Instant::now();
+            match crate::modes::apply(dictation).await {
+                Ok(text) => {
+                    debug!(
+                        "Voice command '{}' applied in {:?}",
+                        dictation.label(),
+                        started.elapsed()
+                    );
+                    post_processed_text = Some(text.clone());
+                    post_process_prompt = dictation
+                        .system_prompt()
+                        .map(|prompt| format!("[{}]\n{}", dictation.label(), prompt));
+                    final_text = text;
+                }
+                Err(e) => {
+                    warn!(
+                        "Voice command '{}' failed after {:?} ({}); pasting the text without it",
+                        dictation.label(),
+                        started.elapsed(),
+                        e
+                    );
+                    post_process_failed = true;
+                }
+            }
+        }
+    } else if post_process {
         // A reply that's blank once cleaned is no better than none.
         let outcome = match tokio::time::timeout(
             POST_PROCESS_TIMEOUT,
@@ -831,6 +873,9 @@ impl ShortcutAction for TranscribeAction {
                                 utils::redact_text(&transcription)
                             );
 
+                            let dictation = crate::modes::resolve_commands(&ah, &transcription);
+                            let dictation = dictation.has_command().then_some(dictation);
+                            let post_process = post_process || dictation.is_some();
                             if post_process {
                                 if use_streaming_overlay {
                                     tm.emit_stream_working(StreamWorkKind::Polishing);
@@ -839,7 +884,12 @@ impl ShortcutAction for TranscribeAction {
                                 }
                             }
                             let Some(processed) = complete_unless_cancelled(
-                                process_transcription_output(&ah, &transcription, post_process),
+                                process_transcription_output_with_mode(
+                                    &ah,
+                                    &transcription,
+                                    post_process,
+                                    dictation.as_ref(),
+                                ),
                                 || rm.was_cancelled_since(cancel_generation),
                             )
                             .await
